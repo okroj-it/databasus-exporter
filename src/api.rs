@@ -1,9 +1,9 @@
 //! Minimal client for the parts of the Databasus REST API the exporter reads.
 //!
 //! Databasus has no API keys, so the client signs in with a user's email and
-//! password and keeps the returned token. When a request comes back 401 (the
-//! token expired, or the password was changed) it signs in again once and
-//! retries.
+//! password (`POST /api/v1/sessions`) and keeps the returned bearer token. When
+//! a request comes back 401 (the token expired, or the password was changed) it
+//! signs in again once and retries.
 
 use std::time::Duration;
 
@@ -38,12 +38,17 @@ pub struct Workspace {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct DatabaseSettings {
+    #[serde(rename = "type")]
+    pub kind: String,
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Database {
     pub id: String,
     pub name: String,
-    #[serde(rename = "type")]
-    pub kind: String,
+    pub settings: DatabaseSettings,
     pub health_status: Option<String>,
 }
 
@@ -51,33 +56,42 @@ pub struct Database {
 #[serde(rename_all = "camelCase")]
 pub struct Backup {
     pub status: String,
-    pub restore_verification_status: Option<String>,
-    pub backup_size_mb: Option<f64>,
-    pub backup_raw_db_size_mb: Option<f64>,
-    pub backup_duration_ms: Option<f64>,
+    pub verification_status: Option<String>,
+    pub size_mb: Option<f64>,
+    pub raw_database_size_mb: Option<f64>,
+    pub duration_ms: Option<f64>,
     pub created_at: String,
 }
 
 #[derive(Debug, Deserialize)]
-pub struct BackupPage {
-    pub backups: Vec<Backup>,
-    pub total: u64,
+#[serde(rename_all = "camelCase")]
+struct PhysicalBackupRow {
+    #[serde(rename = "type")]
+    row_type: Option<String>,
+    status: String,
+    size_mb: Option<f64>,
+    created_at: String,
+    completed_at: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BackupConfig {
     pub is_backups_enabled: bool,
+    pub completed_backup_count: Option<u64>,
 }
 
 #[derive(Deserialize)]
-struct WorkspaceList {
-    workspaces: Vec<Workspace>,
+#[serde(rename_all = "camelCase")]
+struct Page<T> {
+    items: Vec<T>,
+    next_cursor: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct SignIn {
-    token: String,
+    outcome: String,
+    token: Option<String>,
 }
 
 pub struct Client {
@@ -108,13 +122,23 @@ impl Client {
         let body = serde_json::json!({ "email": self.email, "password": self.password });
         let mut resp = self
             .agent
-            .post(format!("{}/users/signin", self.base))
+            .post(format!("{}/sessions", self.base))
             .send_json(&body)?;
         let s: SignIn = resp
             .body_mut()
             .read_json()
             .map_err(|e| Error::Json(e.to_string()))?;
-        self.token = Some(s.token);
+        if s.outcome != "COMPLETED" {
+            return Err(Error::Json(format!(
+                "sign-in requires additional step: {}",
+                s.outcome
+            )));
+        }
+        let token = s
+            .token
+            .filter(|t| !t.is_empty())
+            .ok_or_else(|| Error::Json("sign-in completed without token".into()))?;
+        self.token = Some(token);
         Ok(())
     }
 
@@ -143,20 +167,114 @@ impl Client {
             .map_err(|e| Error::Json(format!("{path}: {e}")))
     }
 
+    fn get_all_pages<T: DeserializeOwned>(&mut self, base_path: &str) -> Result<Vec<T>, Error> {
+        let mut all = Vec::new();
+        let mut cursor: Option<String> = None;
+        let sep = if base_path.contains('?') { '&' } else { '?' };
+        loop {
+            let path = match &cursor {
+                Some(c) => format!("{base_path}{sep}after={c}"),
+                None => base_path.to_string(),
+            };
+            let page: Page<T> = self.get(&path)?;
+            all.extend(page.items);
+            match page.next_cursor {
+                Some(next) if !next.is_empty() && cursor.as_deref() != Some(next.as_str()) => {
+                    cursor = Some(next);
+                }
+                _ => break,
+            }
+        }
+        Ok(all)
+    }
+
     pub fn workspaces(&mut self) -> Result<Vec<Workspace>, Error> {
-        Ok(self.get::<WorkspaceList>("/workspaces")?.workspaces)
+        self.get_all_pages("/workspaces")
     }
 
     pub fn databases(&mut self, workspace_id: &str) -> Result<Vec<Database>, Error> {
-        self.get(&format!("/databases?workspace_id={workspace_id}"))
+        self.get_all_pages(&format!("/databases?workspaceId={workspace_id}"))
     }
 
     /// Newest first.
-    pub fn backups(&mut self, database_id: &str, limit: u32) -> Result<BackupPage, Error> {
-        self.get(&format!("/backups?database_id={database_id}&limit={limit}"))
+    pub fn backups(&mut self, database_id: &str, kind: &str, limit: u32) -> Result<Vec<Backup>, Error> {
+        if kind == "POSTGRES_PHYSICAL" {
+            let page: Page<PhysicalBackupRow> =
+                self.get(&format!("/physical-backups?databaseId={database_id}&limit={limit}"))?;
+            let items = page
+                .items
+                .into_iter()
+                .filter(|r| r.row_type.as_deref() != Some("WAL_RANGE"))
+                .map(|r| {
+                    let duration_ms = r.completed_at.as_deref().and_then(|done| {
+                        let start = r.created_at.parse::<jiff::Timestamp>().ok()?;
+                        let end = done.parse::<jiff::Timestamp>().ok()?;
+                        let diff = end.as_millisecond() - start.as_millisecond();
+                        (diff >= 0).then_some(diff as f64)
+                    });
+                    Backup {
+                        status: r.status,
+                        verification_status: None,
+                        size_mb: r.size_mb,
+                        raw_database_size_mb: None,
+                        duration_ms,
+                        created_at: r.created_at,
+                    }
+                })
+                .collect();
+            return Ok(items);
+        }
+        let page: Page<Backup> =
+            self.get(&format!("/logical-backups?databaseId={database_id}&limit={limit}"))?;
+        Ok(page.items)
     }
 
     pub fn backup_config(&mut self, database_id: &str) -> Result<BackupConfig, Error> {
-        self.get(&format!("/backup-configs/database/{database_id}"))
+        self.get(&format!("/backup-configs/{database_id}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_v376_sign_in_and_pages() {
+        let sign_in: SignIn = serde_json::from_str(
+            r#"{"outcome":"COMPLETED","userId":"u1","email":"e@x","token":"tok123"}"#,
+        )
+        .unwrap();
+        assert_eq!(sign_in.outcome, "COMPLETED");
+        assert_eq!(sign_in.token.as_deref(), Some("tok123"));
+
+        let ws: Page<Workspace> =
+            serde_json::from_str(r#"{"items":[{"id":"w1","name":"Homelab"}]}"#).unwrap();
+        assert_eq!(ws.items.len(), 1);
+        assert!(ws.next_cursor.is_none());
+
+        let dbs: Page<Database> = serde_json::from_str(
+            r#"{"items":[{"id":"d1","workspaceId":"w1","name":"grafana","settings":{"type":"POSTGRES_LOGICAL"},"healthStatus":"AVAILABLE"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(dbs.items[0].settings.kind, "POSTGRES_LOGICAL");
+        assert_eq!(dbs.items[0].health_status.as_deref(), Some("AVAILABLE"));
+
+        let backups: Page<Backup> = serde_json::from_str(
+            r#"{"totalUsageMb":12.5,"items":[{"id":"b1","status":"COMPLETED","verificationStatus":"VERIFIED_SUCCESSFUL","sizeMb":1.5,"rawDatabaseSizeMb":10.0,"durationMs":4200,"createdAt":"2026-12-04T01:00:00Z"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(backups.items[0].size_mb, Some(1.5));
+        assert_eq!(backups.items[0].duration_ms, Some(4200.0));
+        assert_eq!(
+            backups.items[0].verification_status.as_deref(),
+            Some("VERIFIED_SUCCESSFUL")
+        );
+
+        let cfg: BackupConfig = serde_json::from_str(
+            r#"{"databaseId":"d1","isBackupsEnabled":true,"completedBackupCount":14}"#,
+        )
+        .unwrap();
+        assert!(cfg.is_backups_enabled);
+        assert_eq!(cfg.completed_backup_count, Some(14));
     }
 }

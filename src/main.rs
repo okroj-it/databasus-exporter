@@ -58,11 +58,11 @@ fn backup_info(b: &api::Backup) -> Option<BackupInfo> {
     const MIB: f64 = 1024.0 * 1024.0;
     Some(BackupInfo {
         status: b.status.clone(),
-        verification: b.restore_verification_status.clone(),
+        verification: b.verification_status.clone(),
         created: unix_seconds(&b.created_at)?,
-        size_bytes: b.backup_size_mb.map(|m| m * MIB),
-        raw_size_bytes: b.backup_raw_db_size_mb.map(|m| m * MIB),
-        duration_seconds: b.backup_duration_ms.map(|ms| ms / 1000.0),
+        size_bytes: b.size_mb.map(|m| m * MIB),
+        raw_size_bytes: b.raw_database_size_mb.map(|m| m * MIB),
+        duration_seconds: b.duration_ms.map(|ms| ms / 1000.0),
     })
 }
 
@@ -97,16 +97,14 @@ fn collect(client: &mut api::Client) -> Snapshot {
             let mut info = DatabaseInfo {
                 workspace: ws.name.clone(),
                 name: db.name.clone(),
-                kind: db.kind.clone(),
+                kind: db.settings.kind.clone(),
                 healthy: db.health_status.as_deref() == Some("AVAILABLE"),
                 ..Default::default()
             };
-            match client.backups(&db.id, BACKUP_LOOKBACK) {
-                Ok(page) => {
-                    info.backups_total = Some(page.total);
-                    info.latest = page.backups.first().and_then(backup_info);
-                    info.last_success = page
-                        .backups
+            match client.backups(&db.id, &db.settings.kind, BACKUP_LOOKBACK) {
+                Ok(backups) => {
+                    info.latest = backups.first().and_then(backup_info);
+                    info.last_success = backups
                         .iter()
                         .find(|b| b.status == "COMPLETED")
                         .and_then(backup_info);
@@ -117,7 +115,10 @@ fn collect(client: &mut api::Client) -> Snapshot {
                 }
             }
             match client.backup_config(&db.id) {
-                Ok(c) => info.backups_enabled = Some(c.is_backups_enabled),
+                Ok(c) => {
+                    info.backups_enabled = Some(c.is_backups_enabled);
+                    info.backups_total = c.completed_backup_count;
+                }
                 Err(e) => {
                     eprintln!("backup config of {}: {e}", db.name);
                     snap.up = false;
