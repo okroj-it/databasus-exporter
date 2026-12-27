@@ -1,9 +1,10 @@
 //! Minimal client for the parts of the Databasus REST API the exporter reads.
 //!
 //! Databasus has no API keys, so the client signs in with a user's email and
-//! password (`POST /api/v1/sessions`) and keeps the returned bearer token. When
-//! a request comes back 401 (the token expired, or the password was changed) it
-//! signs in again once and retries.
+//! password (`POST /api/v1/sessions`). Since v3.86 the session comes back as an
+//! HttpOnly `databasus_session` cookie (older servers returned a bearer token in
+//! the body; both are handled). When a request comes back 401 (the session
+//! expired, or the password was changed) it signs in again once and retries.
 
 use std::time::Duration;
 
@@ -94,12 +95,24 @@ struct SignIn {
     token: Option<String>,
 }
 
+const SESSION_COOKIE: &str = "databasus_session";
+
+/// Value of the session cookie in one `Set-Cookie` header, if it is that cookie.
+fn session_cookie(set_cookie: &str) -> Option<&str> {
+    let pair = set_cookie.split(';').next()?.trim();
+    let (name, value) = pair.split_once('=')?;
+    (name.trim() == SESSION_COOKIE && !value.is_empty()).then_some(value)
+}
+
+/// How requests prove the session: header name and value.
+type Auth = (&'static str, String);
+
 pub struct Client {
     base: String,
     email: String,
     password: String,
     agent: ureq::Agent,
-    token: Option<String>,
+    auth: Option<Auth>,
 }
 
 impl Client {
@@ -114,7 +127,7 @@ impl Client {
             email,
             password,
             agent,
-            token: None,
+            auth: None,
         }
     }
 
@@ -124,6 +137,13 @@ impl Client {
             .agent
             .post(format!("{}/sessions", self.base))
             .send_json(&body)?;
+        let cookie = resp
+            .headers()
+            .get_all("set-cookie")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .find_map(session_cookie)
+            .map(str::to_owned);
         let s: SignIn = resp
             .body_mut()
             .read_json()
@@ -134,16 +154,21 @@ impl Client {
                 s.outcome
             )));
         }
-        let token = s
-            .token
-            .filter(|t| !t.is_empty())
-            .ok_or_else(|| Error::Json("sign-in completed without token".into()))?;
-        self.token = Some(token);
+        let auth = match (cookie, s.token.filter(|t| !t.is_empty())) {
+            (Some(c), _) => ("Cookie", format!("{SESSION_COOKIE}={c}")),
+            (None, Some(t)) => ("Authorization", format!("Bearer {t}")),
+            (None, None) => {
+                return Err(Error::Json(
+                    "sign-in completed without session cookie or token".into(),
+                ));
+            }
+        };
+        self.auth = Some(auth);
         Ok(())
     }
 
     fn get<T: DeserializeOwned>(&mut self, path: &str) -> Result<T, Error> {
-        if self.token.is_none() {
+        if self.auth.is_none() {
             self.sign_in()?;
         }
         match self.try_get(path) {
@@ -156,12 +181,11 @@ impl Client {
     }
 
     fn try_get<T: DeserializeOwned>(&self, path: &str) -> Result<T, Error> {
-        let token = self.token.as_deref().unwrap_or_default();
-        let mut resp = self
-            .agent
-            .get(format!("{}{path}", self.base))
-            .header("Authorization", format!("Bearer {token}"))
-            .call()?;
+        let mut req = self.agent.get(format!("{}{path}", self.base));
+        if let Some((name, value)) = &self.auth {
+            req = req.header(*name, value);
+        }
+        let mut resp = req.call()?;
         resp.body_mut()
             .read_json()
             .map_err(|e| Error::Json(format!("{path}: {e}")))
@@ -237,6 +261,21 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extracts_session_cookie() {
+        assert_eq!(
+            session_cookie(
+                "databasus_session=abc123; Path=/api; Max-Age=34560000; HttpOnly; SameSite=Strict"
+            ),
+            Some("abc123")
+        );
+        assert_eq!(session_cookie("other=x; Path=/"), None);
+        assert_eq!(session_cookie("databasus_session=; Path=/api"), None);
+        let v386: SignIn =
+            serde_json::from_str(r#"{"outcome":"COMPLETED","userId":"u1"}"#).unwrap();
+        assert!(v386.token.is_none());
+    }
 
     #[test]
     fn parses_v376_sign_in_and_pages() {
